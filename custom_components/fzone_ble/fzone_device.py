@@ -52,6 +52,7 @@ class FzoneBLEDevice:
         self._notify_char: str | None = None
         self._seq: int = 1
         self._transition_task: asyncio.Task[None] | None = None
+        self._idle_disconnect_task: asyncio.Task[None] | None = None
 
     def _next_seq(self) -> int:
         """Increment sequence counter, skipping reserved byte 0x5a."""
@@ -107,34 +108,63 @@ class FzoneBLEDevice:
             self._transition_task.cancel()
         self._transition_task = None
 
+    def _cancel_idle_disconnect(self) -> None:
+        """Cancel pending idle BLE disconnect timer."""
+        if self._idle_disconnect_task and not self._idle_disconnect_task.done():
+            self._idle_disconnect_task.cancel()
+        self._idle_disconnect_task = None
+
+    def _schedule_idle_disconnect(self, delay: float = 20.0) -> None:
+        """Schedule automatic BLE disconnect after idle period to avoid leaking proxy GATT slots."""
+        self._cancel_idle_disconnect()
+
+        async def _idle_close() -> None:
+            await asyncio.sleep(delay)
+            if self._transition_task and not self._transition_task.done():
+                return
+            async with self._lock:
+                if self._client:
+                    _LOGGER.debug("[%s] Closing idle BLE GATT connection after %.0fs", self.address, delay)
+                    try:
+                        await self._client.disconnect()
+                    except Exception:
+                        pass
+                    self._client = None
+
+        self._idle_disconnect_task = self.hass.async_create_task(_idle_close())
+
+    def _resolve_ble_device(self) -> Any:
+        """Resolve latest BLEDevice from Home Assistant Bluetooth manager."""
+        return (
+            bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
+            or bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=False)
+        )
+
     async def _ensure_connected(self) -> BleakClient:
         """Ensure active BLE connection to the lamp."""
         if self._client and self._client.is_connected:
             return self._client
 
         _LOGGER.debug("[%s] Searching for BLE device in Home Assistant Bluetooth cache...", self.address)
-        ble_device = bluetooth.async_ble_device_from_address(
-            self.hass, self.address, connectable=True
-        )
+        ble_device = self._resolve_ble_device()
         if ble_device is None:
-            ble_device = bluetooth.async_ble_device_from_address(
-                self.hass, self.address, connectable=False
-            )
+            for _ in range(15):
+                await asyncio.sleep(1.0)
+                ble_device = self._resolve_ble_device()
+                if ble_device is not None:
+                    break
+        if ble_device is None:
+            raise BleakError(f"{self.name} ({self.address}) not yet seen by any Bluetooth scanner")
 
-        client: BleakClient
-        if ble_device is not None:
-            _LOGGER.debug("[%s] Found BLE device: %s. Connecting via Bluetooth Proxy / local adapter...", self.address, ble_device)
-            client = await establish_connection(
-                BleakClient,
-                ble_device,
-                self.name,
-                max_attempts=3,
-                use_services_cache=True,
-            )
-        else:
-            _LOGGER.debug("[%s] Device not in cache. Attempting direct BleakClient connection...", self.address)
-            client = BleakClient(self.address, timeout=15.0)
-            await client.connect()
+        _LOGGER.debug("[%s] Found BLE device: %s. Connecting via Bluetooth Proxy / local adapter...", self.address, ble_device)
+        client = await establish_connection(
+            BleakClient,
+            ble_device,
+            self.name,
+            max_attempts=5,
+            use_services_cache=False,
+            ble_device_callback=self._resolve_ble_device,
+        )
 
         self._client = client
 
@@ -143,15 +173,20 @@ class FzoneBLEDevice:
         notify_char = None
 
         for service in client.services:
+            suuid = service.uuid.lower()
+            if suuid.startswith("00001800-") or suuid.startswith("00001801-"):
+                continue
             for char in service.characteristics:
+                cuuid = char.uuid.lower()
                 props = char.properties
+                _LOGGER.debug("[%s] GATT service=%s char=%s props=%s", self.address, suuid, cuuid, props)
                 if "write" in props or "write-without-response" in props:
-                    if "ae01" in char.uuid.lower() or "6e400002" in char.uuid.lower():
+                    if any(k in cuuid for k in ("af01", "ae01", "6e400002", "fff2", "ffe1")):
                         write_char = char.uuid
                     elif write_char is None:
                         write_char = char.uuid
                 if "notify" in props:
-                    if "ae02" in char.uuid.lower() or "6e400003" in char.uuid.lower():
+                    if any(k in cuuid for k in ("af02", "ae02", "6e400003", "fff1", "ffe1")):
                         notify_char = char.uuid
                     elif notify_char is None:
                         notify_char = char.uuid
@@ -192,6 +227,7 @@ class FzoneBLEDevice:
                         if i + CHUNK_SIZE < total_len:
                             await asyncio.sleep(CHUNK_DELAY)
 
+                self._schedule_idle_disconnect()
                 return True
             except Exception as err:
                 _LOGGER.error("[%s] Error sending command to FZONE lamp: %s", self.address, err)
@@ -228,34 +264,36 @@ class FzoneBLEDevice:
         target_rgbw: tuple[int, int, int, int],
         target_brightness: int,
     ) -> bool:
-        """Apply state immediately without transition."""
-        self._rgbw = target_rgbw
-        self._brightness = target_brightness
-
-        b_ratio = self._brightness / 255.0
-        r_pct = round((self._rgbw[0] / 255.0) * b_ratio * 100)
-        g_pct = round((self._rgbw[1] / 255.0) * b_ratio * 100)
-        b_pct = round((self._rgbw[2] / 255.0) * b_ratio * 100)
-        w_pct = round((self._rgbw[3] / 255.0) * b_ratio * 100)
+        """Apply state immediately without transition, committing state only on BLE success."""
+        b_ratio = target_brightness / 255.0
+        r_pct = round((target_rgbw[0] / 255.0) * b_ratio * 100)
+        g_pct = round((target_rgbw[1] / 255.0) * b_ratio * 100)
+        b_pct = round((target_rgbw[2] / 255.0) * b_ratio * 100)
+        w_pct = round((target_rgbw[3] / 255.0) * b_ratio * 100)
 
         # Fallback to white if all 0 but turning ON
-        if (r_pct + g_pct + b_pct + w_pct) == 0 and self._brightness > 0:
+        if (r_pct + g_pct + b_pct + w_pct) == 0 and target_brightness > 0:
             w_pct = max(1, round(b_ratio * 100))
-
-        # Always update local state optimistically
-        self._is_on = True
-        self._notify_callbacks()
 
         p_power_on = build_fzone_packet(0x01, [0x01])
         p_mode_manual = build_fzone_packet(0x02, [0x00])
         p_rgbw = build_manual_rgbw_packet(r_pct, g_pct, b_pct, w_pct, co2=self._co2)
 
         _LOGGER.debug("[%s] Executing turn_on: R=%d%%, G=%d%%, B=%d%%, W=%d%%", self.address, r_pct, g_pct, b_pct, w_pct)
-        await self.async_send_packet(p_power_on)
+        if not await self.async_send_packet(p_power_on):
+            return False
         await asyncio.sleep(0.04)
-        await self.async_send_packet(p_mode_manual)
+        if not await self.async_send_packet(p_mode_manual):
+            return False
         await asyncio.sleep(0.04)
-        return await self.async_send_packet(p_rgbw)
+        if not await self.async_send_packet(p_rgbw):
+            return False
+
+        self._rgbw = target_rgbw
+        self._brightness = target_brightness
+        self._is_on = True
+        self._notify_callbacks()
+        return True
 
     async def _async_run_transition(
         self,
@@ -272,11 +310,14 @@ class FzoneBLEDevice:
             p_power_on = build_fzone_packet(0x01, [0x01])
             p_mode_manual = build_fzone_packet(0x02, [0x00])
             p_rgbw_zero = build_manual_rgbw_packet(0, 0, 0, 0, co2=self._co2)
-            await self.async_send_packet(p_power_on)
+            if not await self.async_send_packet(p_power_on):
+                return
             await asyncio.sleep(0.04)
-            await self.async_send_packet(p_mode_manual)
+            if not await self.async_send_packet(p_mode_manual):
+                return
             await asyncio.sleep(0.04)
-            await self.async_send_packet(p_rgbw_zero)
+            if not await self.async_send_packet(p_rgbw_zero):
+                return
             self._is_on = True
             self._notify_callbacks()
         else:
@@ -321,7 +362,9 @@ class FzoneBLEDevice:
                 self._rgbw = (cur_r, cur_g, cur_b, cur_w)
 
                 p_rgbw = build_manual_rgbw_packet(r_pct, g_pct, b_pct, w_pct, co2=self._co2)
-                await self.async_send_packet(p_rgbw)
+                if not await self.async_send_packet(p_rgbw):
+                    _LOGGER.warning("[%s] Aborting transition due to BLE send failure.", self.address)
+                    return
 
                 if (now - last_notify) >= 10.0 or progress >= 1.0:
                     self._notify_callbacks()
@@ -354,20 +397,23 @@ class FzoneBLEDevice:
             )
             return True
 
-        self._is_on = False
-        self._notify_callbacks()
-
-        p_power_off = build_fzone_packet(0x01, [0x00])
         p_rgbw_off = build_manual_rgbw_packet(0, 0, 0, 0, co2=self._co2)
+        p_power_off = build_fzone_packet(0x01, [0x00])
 
         _LOGGER.debug("[%s] Executing turn_off", self.address)
-        await self.async_send_packet(p_power_off)
-        await asyncio.sleep(0.04)
-        return await self.async_send_packet(p_rgbw_off)
+        if not await self.async_send_packet(p_rgbw_off):
+            return False
+        await asyncio.sleep(0.1)
+        ok = await self.async_send_packet(p_power_off)
+        if ok:
+            self._is_on = False
+            self._notify_callbacks()
+        return ok
 
     async def async_disconnect(self) -> None:
         """Disconnect BLE client."""
         self._cancel_transition()
+        self._cancel_idle_disconnect()
         async with self._lock:
             if self._client:
                 try:

@@ -17,6 +17,7 @@ A custom Home Assistant integration to control **FZONE BLE Aquarium LED Lights**
 - 🌅 **Smooth Transitions (`LightEntityFeature.TRANSITION`)**: Built-in support for gradual sunrise/sunset and scene transitions (`transition` parameter in `light.turn_on` and `light.turn_off`).
 - 📶 **ESPHome Bluetooth Proxy Support**: Control the lamp seamlessly from anywhere in your home using an inexpensive ESP32 Bluetooth Proxy (e.g., M5Stack Atom Lite).
 - 🔄 **Auto Discovery**: Automatically detects nearby FZONE lamps and prompts for setup in the UI.
+- 🔌 **Idle GATT Auto-Disconnect & Reconnect**: Automatically closes idle BLE connections after 20s to free up ESPHome Bluetooth Proxy GATT slots, retries scanner discovery (`ble_device_callback`), and commits light state only after verified BLE writes.
 - ⚡ **Ultra Low Latency**: Fast, reliable command execution using `bleak-retry-connector`.
 
 ---
@@ -52,7 +53,7 @@ A custom Home Assistant integration to control **FZONE BLE Aquarium LED Lights**
 
 1. In Home Assistant, go to **Settings** ➡️ **Devices & Services**.
 2. Click **+ Add Integration** and search for **FZONE BLE Aquarium Light**.
-3. Select your discovered lamp from the list (or manually enter its Bluetooth MAC address, e.g., `F1:02:01:EB:A3:65`).
+3. Select your discovered lamp from the list (or manually enter its Bluetooth MAC address, e.g., `AA:BB:CC:DD:EE:FF`).
 4. Click **Submit**. Your aquarium light is now ready to use!
 
 ---
@@ -72,11 +73,14 @@ esp32:
   board: m5stack-atom
   framework:
     type: esp-idf
+    advanced:
+      sram1_as_iram: true
 
 logger:
   level: INFO
 
 api:
+  reboot_timeout: 15min
 
 ota:
   - platform: esphome
@@ -84,17 +88,18 @@ ota:
 wifi:
   ssid: "YOUR_WIFI_SSID"
   password: "YOUR_WIFI_PASSWORD"
-  power_save_mode: none
-  fast_connect: true
+  power_save_mode: light
 
 esp32_ble_tracker:
   scan_parameters:
-    interval: 1100ms
-    window: 1100ms
     active: true
 
 bluetooth_proxy:
   active: true
+
+button:
+  - platform: restart
+    name: "Restart Bluetooth Proxy"
 ```
 
 ---
